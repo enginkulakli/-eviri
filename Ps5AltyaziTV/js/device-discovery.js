@@ -38,6 +38,8 @@
     return output;
   }
 
+  function hex(bytes) { return Array.prototype.map.call(bytes, function (b) { return ("0" + b.toString(16)).slice(-2); }).join(""); }
+
   function keyBytes(key) {
     return key.match(/../g).map(function (byte) { return parseInt(byte, 16); });
   }
@@ -101,11 +103,10 @@
         deviceId = randomId();
         options.write("deviceDiscoveryId", deviceId);
       }
-      var key = enroll ? randomId() : saved.key;
+      var storedKey = enroll ? null : saved.key;
       var run = { probes: [], pending: 0, next: 0 };
       active = run;
-      var code = enroll ? key.match(/.{1,4}/g).join("-").toUpperCase() : "";
-      options.status(enroll ? "TV " + deviceId.slice(0, 6).toUpperCase() + " · Kod " + code : "Eşleştirilmiş cihaz aranıyor…");
+      options.status(enroll ? "Tablet aranıyor…" : "Eşleştirilmiş cihaz aranıyor…");
       readNetwork(function (network) {
         if (active !== run) return;
         var last = options.read("tabletIp");
@@ -127,6 +128,7 @@
           try { socket = new root.WebSocket("ws://" + ip + ":8790/ps5-discovery"); } catch (_) { return; }
           run.pending++;
           var nonce = randomId(), exchange = "", host = null, port = null, serverId = null;
+          var key = storedKey, keys, salt, commitment, sequence, digits;
           var timer = null, complete = false;
           function finish() {
             if (complete) return;
@@ -145,7 +147,16 @@
             if (run !== active) return finish();
             root.clearTimeout(timer);
             timer = root.setTimeout(finish, 2000);
-            try { socket.send(JSON.stringify({ type: "discover", version: 1, tvId: deviceId, nonce: nonce, pair: enroll })); }
+            try {
+              var request = { type: "discover", version: enroll ? 2 : 1, tvId: deviceId, nonce: nonce, pair: enroll };
+              if (enroll) {
+                keys = root.nacl.box.keyPair.fromSecretKey(root.crypto.getRandomValues(new Uint8Array(32)));
+                salt = randomId();
+                commitment = root.sha256(["ps5-tv-pair-v2", deviceId, nonce, hex(keys.publicKey), salt].join("|"));
+                request.commit = commitment;
+              }
+              socket.send(JSON.stringify(request));
+            }
             catch (_) { finish(); }
           };
           socket.onmessage = function (event) {
@@ -153,9 +164,28 @@
             var message;
             try { message = JSON.parse(event.data); } catch (_) { return finish(); }
             if (!message) return finish();
-            if (enroll && message.type === "pending" && !exchange) {
+            if (enroll && message.type === "offer" && !sequence && !run.owner) {
+              if (!ID.test(message.serverId) || !ID.test(message.nonce) || message.host !== ip ||
+                  typeof message.port !== "number" || message.port % 1 || message.port < 1024 || message.port > 65535 ||
+                  !PROOF.test(message.publicKey)) return finish();
+              run.owner = socket;
+              sequence = [message.serverId, deviceId, nonce, message.nonce, ip, message.port].join("|");
+              var shared = root.nacl.scalarMult(keys.secretKey, new Uint8Array(keyBytes(message.publicKey)));
+              keys.secretKey.fill(0);
+              if (!shared.some(function (b) { return b !== 0; })) return finish();
+              var context = [sequence, commitment, message.publicKey, hex(keys.publicKey), salt].join("|");
+              key = sign(hex(shared), "pair-key", context).slice(0, 32);
+              digits = ("000000" + (parseInt(sign(hex(shared), "pair-code", context).slice(0, 12), 16) % 1000000)).slice(-6);
+              shared.fill(0);
+              try { socket.send(JSON.stringify({ type: "reveal", publicKey: hex(keys.publicKey), salt: salt })); }
+              catch (_) { finish(); }
+              return;
+            }
+            if (enroll && message.type === "pending" && message.version === 2 && digits && !exchange) {
+              options.status("TV " + deviceId.slice(0, 6).toUpperCase() + " · Kod " + digits.slice(0, 3) + " " + digits.slice(3));
+              digits = null;
               root.clearTimeout(timer);
-              timer = root.setTimeout(finish, 70000);
+              timer = root.setTimeout(finish, 180000);
               return;
             }
             if (message.type === "challenge" && !exchange) {
@@ -167,7 +197,7 @@
                   (!enroll && serverId !== saved.serverId) || typeof port !== "number" ||
                   port % 1 !== 0 || port < 1024 || port > 65535) return finish();
               exchange = [serverId, deviceId, nonce, message.nonce, host, port].join("|");
-              if (!matches(message.proof, sign(key, "server", exchange))) return finish();
+              if ((enroll && sequence !== exchange) || !matches(message.proof, sign(key, "server", exchange))) return finish();
               try { socket.send(JSON.stringify({ type: "authenticate", proof: sign(key, "tv", exchange) })); }
               catch (_) { finish(); }
               return;

@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { createHmac, webcrypto } = require("node:crypto");
+const { createHmac, createHash, generateKeyPairSync, createPublicKey, diffieHellman, webcrypto } = require("node:crypto");
 const test = require("node:test");
 const vm = require("node:vm");
 
@@ -9,7 +9,7 @@ const serverId = "fedcba9876543210fedcba9876543210";
 const secret = (value, role, seq) => createHmac("sha256", Buffer.from(value, "hex"))
   .update("ps5-discovery-v1|" + role + "|" + seq).digest("hex");
 
-function network({ wrongFirst = false, samsungFallback = false, handshakeDelay = 0 } = {}) {
+function network({ wrongFirst = false, samsungFallback = false, handshakeDelay = 0, inputDelay = 1000 } = {}) {
   const settings = new Map([["tabletIp", "192.168.1.3"]]);
   const statuses = [];
   const contacts = [];
@@ -31,19 +31,41 @@ function network({ wrongFirst = false, samsungFallback = false, handshakeDelay =
     WebSocket: function (url) {
       const host = new URL(url).hostname;
       contacts.push(host);
-      let closed = false, seq, key;
+      let closed = false, seq, key, request, serverPublic, ephemeral;
       const receive = (packet) => queue(() => { if (!closed && this.onmessage) this.onmessage({ data: JSON.stringify(packet) }); });
       this.close = () => { closed = true; };
       this.send = (text) => {
         const msg = JSON.parse(text);
         if (msg.type === "discover") {
-          const code = statuses.at(-1).split("Kod ")[1];
-          key = msg.pair ? code.replace(/-/g, "").toLowerCase() : serverKey;
-          if (wrongFirst || host !== serverAddress) key = "f".repeat(32);
+          request = msg;
           const nonce = "0".repeat(32);
           seq = [serverId, msg.tvId, msg.nonce, nonce, host, 8787].join("|");
-          if (msg.pair) receive({type: "pending"});
-          receive({type: "challenge", serverId, nonce, host, port: 8787, proof: secret(key, "server", seq)});
+          if (msg.pair) {
+            assert.equal(msg.version, 2);
+            assert(!statuses.some(line => line.includes("Kod ")));
+            ephemeral = generateKeyPairSync("x25519");
+            serverPublic = ephemeral.publicKey.export({format:"der", type:"spki"}).subarray(-32).toString("hex");
+            receive({type:"offer", serverId, nonce, host, port:8787, publicKey:serverPublic});
+          } else {
+            key = host === serverAddress ? serverKey : "f".repeat(32);
+            receive({type:"challenge",serverId,nonce,host,port:8787,proof:secret(key,"server",seq)});
+          }
+        } else if (msg.type === "reveal") {
+          assert.equal(createHash("sha256").update(["ps5-tv-pair-v2",request.tvId,request.nonce,msg.publicKey,msg.salt].join("|")).digest("hex"), request.commit);
+          const pub = createPublicKey({key:Buffer.from("302a300506032b656e032100"+msg.publicKey,"hex"),format:"der",type:"spki"});
+          const shared = diffieHellman({privateKey:ephemeral.privateKey,publicKey:pub}).toString("hex");
+          const ctx = [seq,request.commit,serverPublic,msg.publicKey,msg.salt].join("|");
+          key = secret(shared,"pair-key",ctx).slice(0,32);
+          const expected = String(parseInt(secret(shared,"pair-code",ctx).slice(0,12),16)%1000000).padStart(6,"0");
+          receive({type:"pending",version:2});
+          queue(() => {
+            if (closed) return;
+            const code = statuses.at(-1).match(/Kod (\d{3}) (\d{3})$/);
+            assert(code);
+            assert.equal(code[1]+code[2],expected);
+            if (wrongFirst) return this.onclose();
+            receive({type:"challenge",serverId,nonce:"0".repeat(32),host,port:8787,proof:secret(key,"server",seq)});
+          }, inputDelay);
         } else {
           assert.equal(msg.proof, secret(key, "tv", seq));
           serverKey = key;
@@ -56,8 +78,8 @@ function network({ wrongFirst = false, samsungFallback = false, handshakeDelay =
       }, handshakeDelay);
     },
   };
-  const context = vm.createContext({window: root});
-  for (const file of ["vendor/sha256.min.js", "device-discovery.js"]) {
+  const context = vm.createContext({window: root, self: root});
+  for (const file of ["vendor/sha256.min.js", "vendor/nacl-fast.min.js", "device-discovery.js"]) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, "../Ps5AltyaziTV/js", file), "utf8"), context);
   }
   const start = () => new root.Ps5DeviceDiscovery({
@@ -115,4 +137,14 @@ test("uses the configured Samsung network when SystemInfo is stale and tolerates
   lan.start().search(false);
   lan.run();
   assert.deepEqual(lan.connections, [["192.168.1.3", 8787], ["192.168.1.5", 8787]]);
+});
+
+test("a two-minute entry succeeds and an expired code cannot pair", () => {
+  for (const [inputDelay, paired] of [[120000, true], [181000, false]]) {
+    const lan = network({inputDelay});
+    const discovery = lan.start();
+    discovery.search(true);
+    lan.run();
+    assert.equal(discovery.saved(), paired);
+  }
 });
