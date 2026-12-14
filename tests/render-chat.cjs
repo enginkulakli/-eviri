@@ -1,0 +1,86 @@
+// Browser test and synthetic comparison. No video frames or game assets are uploaded.
+const { chromium } = require("playwright-core");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const {execFileSync} = require("node:child_process");
+(async () => {
+  const browser = await chromium.launch({executablePath:execFileSync("which",["google-chrome"],{encoding:"utf8"}).trim()});
+  try {
+    fs.mkdirSync("previews",{recursive:true});
+    for (const [width,height] of [[1280,720],[1920,1080],[1280,960]]) {
+      const page = await browser.newPage({viewport:{width,height}});
+      await page.setContent('<div id="scene"><div id="phone"><strong>Mira</strong><hr>Bugün</div></div><div id="textOverlay"></div>');
+      await page.addStyleTag({path:"Ps5AltyaziTV/css/style.css"});
+      await page.addStyleTag({content:
+        '#scene {position:absolute; inset:0; background:linear-gradient(140deg,#16263e,#35485c 40%,#102239)}' +
+        '#phone {position:absolute; background:#f4f6fa; border-radius:22px; box-shadow:0 0 0 10px #101722; color:#374455;text-align:center;padding-top:2%;font:18px Arial}' +
+        '.source {position:absolute; border-radius:9px; font-family:Arial; overflow:hidden; padding:3px; line-height:1.12}'});
+      await page.addScriptTag({path:"Ps5AltyaziTV/js/text-overlay.js"});
+      const data = await page.evaluate(() => {
+        const area = {w:innerWidth,h:innerWidth*9/16,y:(innerHeight-innerWidth*9/16)/2};
+        const scene=document.getElementById("scene");
+        function place(el,x,y,w,h) {
+          Object.assign(el.style,{left:x*area.w+"px",top:(area.y+y*area.h)+"px",width:w*area.w+"px",height:h*area.h+"px"});
+        }
+        place(document.getElementById("phone"),.39,.09,.22,.82);
+        const messages=[
+          ["I can't believe you're selling that house!", "O evi satacağına inanamıyorum!", .405,.31,.152,.09,0xdde1e8,"left"],
+          ["You don't want me to mess with it?", "O işe karışmamı istemiyor musun?",.442,.43,.153,.09,0x0862cf,"right"],
+          ["Nobody lives there anymore.", "Artık orada kimse yaşamıyor.",.445,.55,.150,.089,0x0862cf,"right"]
+        ];
+        window.sample={frameWidth:1920,frameHeight:1080,blocks:messages.map(([src,text,x,y,w,h,rgb,align],i)=>{
+          const el=document.createElement("div");
+          el.className="source";el.textContent=src;
+          Object.assign(el.style,{color:i?"white":"black",backgroundColor:"#"+rgb.toString(16).padStart(6,"0"),fontSize:area.h*.023+"px"});
+          place(el,x,y,w,h);scene.appendChild(el);
+          return {id:String(i),text,x,y,w,h,ttlMs:14000,bubble:{v:1,rgb,align,lines:2}};
+        })};
+        return area;
+      });
+      const prefix="previews/"+width+"x"+height;
+      await page.screenshot({path:prefix+"-source.png"});
+      await page.evaluate(() => {
+        window.overlay=new Ps5TextOverlay(document.getElementById("textOverlay"),window);
+        overlay.update(sample);
+      });
+      await page.screenshot({path:prefix+"-turkish.png"});
+      const results=await page.evaluate(area=>{
+        const layer=document.getElementById("textOverlay");
+        const nodes=Array.from(layer.children);
+        function check(ok,msg) {if(!ok)throw Error(msg);}
+        check(nodes.length===3,"missing boxes");
+        nodes.forEach((node,i)=>{
+          const r=node.getBoundingClientRect(), b=sample.blocks[i];
+          check(Math.abs(r.x-b.x*area.w)<=1 && Math.abs(r.y-area.y-b.y*area.h)<=1,"anchor");
+          check(r.width<=b.w*area.w+.01 && r.height<=b.h*area.h+.01,"grew");
+          check(node.scrollHeight<=node.clientHeight && node.scrollWidth<=node.clientWidth && node.textContent===b.text,"clipped ordinary text");
+          check(node.style.textAlign===b.bubble.align,"lane");
+          check(getComputedStyle(node).color===(i?"rgb(255, 255, 255)":"rgb(0, 0, 0)"),"contrast");
+        });
+        const observer=new MutationObserver(()=>{});
+        observer.observe(layer,{childList:true,subtree:true,attributes:true,characterData:true});
+        for(let ms=0;ms<60000;ms+=500) overlay.update(JSON.parse(JSON.stringify(sample)));
+        check(observer.takeRecords().length===0,"unexpected DOM writes");
+        sample.blocks.shift();sample.blocks[0].y-=.1;
+        sample.blocks.push({...sample.blocks[1],id:"new",text:"İ".repeat(650),y:.68});
+        overlay.update(sample);
+        check(!nodes[0].parentNode && layer.children[0]===nodes[1],"scroll reconciliation");
+        check(Math.abs(nodes[1].getBoundingClientRect().y-area.y-.33*area.h)<=1,"scroll anchor");
+        const long=layer.lastChild;
+        check(long.textContent.endsWith("…") && long.scrollWidth<=long.clientWidth && long.scrollHeight<=long.clientHeight,"overflow");
+        const previous=sample.blocks[0];
+        delete previous.bubble;
+        overlay.update(sample);
+        check(!nodes[1].classList.contains("chat") && !nodes[1].style.height,"legacy reset");
+        sample.blocks[1].bubble={v:1,rgb:"red",lines:0,align:"right"};
+        overlay.update(sample);
+        check(!nodes[2].classList.contains("chat"),"unsafe style");
+        overlay.update({...sample,blocks:[]});
+        return layer.children.length;
+      },data);
+      assert.equal(results,0);
+      console.log(width,height,"chat geometry, contrast, 120 updates without mutation, long text, scroll, legacy passed");
+      await page.close();
+    }
+  } finally {await browser.close();}
+})().catch(e=>{console.error(e);process.exitCode=1});

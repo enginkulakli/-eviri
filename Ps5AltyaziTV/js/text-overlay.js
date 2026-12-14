@@ -75,11 +75,76 @@
       return best;
     }
 
+    // Optional v1 metadata. Legacy boxes continue to use the general placement engine.
+    function chatStyle(block) {
+      var b = block.bubble;
+      if (!b || b.v !== 1 || !number(b.rgb) || Math.floor(b.rgb) !== b.rgb ||
+          b.rgb < 0 || b.rgb > 16777215 || !number(b.lines) ||
+          Math.floor(b.lines) !== b.lines || b.lines < 1 || b.lines > 20 ||
+          (b.align !== "left" && b.align !== "right" && b.align !== "center")) return null;
+      return b;
+    }
+
+    function paintChat(box, area) {
+      var b = box.bounds, meta = box.chat, el = box.element, css = el.style;
+      var x = Math.ceil(area.x + b.x * area.w), y = Math.ceil(area.y + b.y * area.h);
+      var w = Math.max(1, Math.floor(area.x + (b.x + b.w) * area.w) - x);
+      var h = Math.max(1, Math.floor(area.y + (b.y + b.h) * area.h) - y);
+      var rect = { x: x, y: y, w: w, h: h };
+      if (box.x !== x) css.left = x + "px";
+      if (box.y !== y) css.top = y + "px";
+      box.x = x;
+      box.y = y;
+      if (!box.dirty && box.w === w && box.h === h) return rect;
+      box.w = w;
+      box.h = h;
+      box.dirty = false;
+      el.className = "text-box chat";
+      css.width = w + "px";
+      css.height = h + "px";
+      css.maxHeight = h + "px";
+      css.textAlign = meta.align;
+      var rgb = meta.rgb;
+      css.backgroundColor = "#" + ("000000" + rgb.toString(16)).slice(-6);
+      css.color = ((rgb >> 16) * 299 + ((rgb >> 8) & 255) * 587 + (rgb & 255) * 114) > 150000 ? "#000" : "#fff";
+      var pad = Math.min(Math.floor(w / 12), Math.ceil(h / meta.lines * .12));
+      css.padding = "0 " + pad + "px";
+      css.visibility = "visible";
+      // Measure actual Turkish glyphs. Keep the bounded rectangle even on an overfull line.
+      var cap = Math.max(1, Math.floor(Math.min(area.h * .035, h / (meta.lines * 1.12))));
+      var low = Math.min(cap, Math.max(9, Math.round(area.h / 90))), high = cap;
+      var best = 0, mid;
+      function fits() { return el.scrollHeight <= h && el.scrollWidth <= w; }
+      el.textContent = b.text;
+      while (low <= high) {
+        mid = Math.floor((low + high) / 2);
+        css.fontSize = mid + "px";
+        if (fits()) { best = mid; low = mid + 1; } else high = mid - 1;
+      }
+      css.fontSize = (best || low) + "px";
+      if (!best) {
+        low = 0;
+        high = b.text.length - 1;
+        while (low <= high) {
+          mid = Math.floor((low + high) / 2);
+          el.textContent = b.text.slice(0, mid) + "…";
+          if (fits()) { best = mid; low = mid + 1; } else high = mid - 1;
+        }
+        if (best && /[\uD800-\uDBFF]/.test(b.text.charAt(best - 1))) best--;
+        el.textContent = b.text.slice(0, best) + "…";
+      }
+      return rect;
+    }
+
     function layout() {
       var area = videoArea(), placed = [];
       counts = { moved: 0, smaller: 0, grid: false };
       if (!area.w || !area.h) return;
-      var ids = Object.keys(boxes).sort(function (a, b) {
+      var ids = Object.keys(boxes).filter(function (id) {
+        if (!boxes[id].chat) return true;
+        placed.push(paintChat(boxes[id], area));
+        return false;
+      }).sort(function (a, b) {
         var first = boxes[a].bounds, second = boxes[b].bounds;
         return Number(second.text.length > 60) - Number(first.text.length > 60) ||
           first.y - second.y || first.x - second.x || (a < b ? -1 : 1);
@@ -150,7 +215,16 @@
           boxes[block.id] = box;
           layer.appendChild(box.element);
         }
-        if (box.element.textContent !== block.text) {
+        var chat = chatStyle(block), old = box.chat;
+        var dirty = !box.bounds || box.bounds.text !== block.text || !!chat !== !!old ||
+          (chat && (old.rgb !== chat.rgb || old.lines !== chat.lines || old.align !== chat.align));
+        if (old && !chat) {
+          box.element.style.cssText = "";
+          box.x = box.y = null;
+        }
+        box.chat = chat;
+        if (dirty) { box.dirty = true; changed = true; }
+        if (!chat && box.element.textContent !== block.text) {
           box.element.textContent = block.text;
           changed = true;
         }
