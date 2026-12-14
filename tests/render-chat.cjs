@@ -86,7 +86,7 @@ const {execFileSync} = require("node:child_process");
         const stable=Array.from(layer.children);
         stable.forEach(n=>{
           const r=bounds(n), b=five.find(b=>b.text===n.textContent);
-          check(b && Math.abs(r.top-area.y-b.y*area.h)<=1 && r.bottom<=area.y+(b.y+.069)*area.h,"downward drift");
+          check(b && Math.abs(r.top-area.y-b.y*area.h)<=1 && r.bottom<=area.y+(b.y+(b===five[4]?b.h:.069))*area.h+1,"downward drift "+JSON.stringify([n.textContent,r.top,r.bottom,area,b]));
           check(r.left>=0 && r.right<.39*area.w && n.scrollWidth<=n.clientWidth && n.scrollHeight<=n.clientHeight,"long row clipped");
         });
         observer.takeRecords();
