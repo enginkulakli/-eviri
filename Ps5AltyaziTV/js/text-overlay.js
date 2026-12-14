@@ -126,7 +126,7 @@
       }
       width = Math.min(room, width);
       return { x: area.x + (useLeft ? left - width : right) * area.w,
-        w: Math.floor(width * area.w) };
+        w: Math.floor(width * area.w), room: Math.floor(room * area.w), left: useLeft };
     }
 
     function placeChat(rows, area) {
@@ -134,31 +134,43 @@
       var lane = sideColumn(rows, area), gap = 2;
       var top = Math.ceil(area.y), bottom = Math.floor(area.y + area.h);
       rows.sort(function (a, b) { return a.bounds.y - b.bounds.y || a.bounds.x - b.bounds.x; });
-      var total = 0, heights = rows.map(function (row) {
-        var h = Math.max(Math.round(area.h * .034), Math.floor(row.bounds.h * area.h));
-        total += h;
-        return h;
-      });
-      var scale = Math.min(1, (bottom - top - gap * (rows.length - 1)) / total);
-      var cursor = top;
-      var rects = rows.map(function (row, i) {
-        var b = row.bounds, align = row.chat.align;
-        var w = Math.min(lane.w, Math.ceil(Math.max(.055, b.w * 1.10) * area.w));
-        var x = lane.x + (lane.w - w) * (align === "right" ? 1 : align === "left" ? 0 : .5);
-        var h = Math.max(1, Math.floor(heights[i] * scale));
-        var y = Math.max(cursor, Math.round(area.y + b.y * area.h));
-        cursor = y + h + gap;
-        return { x: Math.round(x), y: y, w: w, h: h };
-      });
-      for (var i = rows.length - 1; i >= 0; i--) {
-        var rect = rects[i], row = rows[i];
-        rect.y = Math.min(rect.y, bottom - rect.h);
-        bottom = rect.y - gap;
-        if (rect.w < 12) {
+      // Each source top owns the interval up to the next row. Reserve a
+      // minimum slot only for coincident anchors, without accumulating drift.
+      var min = Math.max(1, Math.min(Math.floor(area.h * .023),
+        Math.floor((bottom - top + gap) / rows.length) - gap));
+      var cursor = bottom + gap;
+      var anchors = rows.map(function (row) { return Math.round(area.y + row.bounds.y * area.h); });
+      var i;
+      for (i = rows.length - 1; i >= 0; i--) {
+        anchors[i] = Math.min(anchors[i], cursor - min - gap);
+        cursor = anchors[i];
+      }
+      cursor = top;
+      for (i = 0; i < rows.length; i++) {
+        anchors[i] = Math.max(cursor, anchors[i]);
+        cursor = anchors[i] + min + gap;
+      }
+      rows.forEach(function (row, index) {
+        if (lane.w < 12) {
           row.element.style.visibility = "hidden";
           row.dirty = true;
-        } else paintChat(row, area, rect);
-      }
+          return;
+        }
+        var b = row.bounds, align = row.chat.align;
+        var y = anchors[index], available = (index + 1 < rows.length ? anchors[index + 1] - gap : bottom) - y;
+        var h = Math.min(available, Math.max(min, Math.floor(b.h * area.h)));
+        var w = Math.min(lane.w, Math.ceil(Math.max(.055, b.w * 1.10) * area.w));
+        var x = lane.x + (lane.w - w) * (align === "right" ? 1 : align === "left" ? 0 : .5);
+        // Grow away from the phone before reducing the font. Use spare
+        // vertical space only within this row's slot.
+        var readable = Math.max(12, Math.round(area.h * .018));
+        var ink = b.text.length * readable * readable * .74;
+        var extra = Math.max(0, Math.min(lane.room - lane.w, Math.ceil(ink / h) - w));
+        if (lane.left) x -= extra;
+        w += extra;
+        h = Math.min(available, Math.max(h, Math.ceil(ink / w)));
+        paintChat(row, area, { x: Math.round(x), y: y, w: w, h: h });
+      });
     }
 
     function paintChat(box, area, rect) {
@@ -185,27 +197,19 @@
       css.visibility = "visible";
       // Measure actual Turkish glyphs. Keep the bounded rectangle even on an overfull line.
       var cap = Math.max(1, Math.floor(Math.min(area.h * .035, h / (meta.lines * 1.12))));
-      var low = Math.min(cap, Math.max(9, Math.round(area.h / 90))), high = cap;
-      var best = 0, mid;
+      var low = 1, high = cap, best = 0, mid;
       function fits() { return el.scrollHeight <= h && el.scrollWidth <= w; }
-      el.textContent = b.text;
+      if (el.textContent !== b.text) el.textContent = b.text;
       while (low <= high) {
         mid = Math.floor((low + high) / 2);
         css.fontSize = mid + "px";
+        css.lineHeight = "1.12";
+        if (!fits()) css.lineHeight = "1.02";
         if (fits()) { best = mid; low = mid + 1; } else high = mid - 1;
       }
-      css.fontSize = (best || low) + "px";
-      if (!best) {
-        low = 0;
-        high = b.text.length - 1;
-        while (low <= high) {
-          mid = Math.floor((low + high) / 2);
-          el.textContent = b.text.slice(0, mid) + "…";
-          if (fits()) { best = mid; low = mid + 1; } else high = mid - 1;
-        }
-        if (best && /[\uD800-\uDBFF]/.test(b.text.charAt(best - 1))) best--;
-        el.textContent = b.text.slice(0, best) + "…";
-      }
+      css.fontSize = (best || 1) + "px";
+      css.lineHeight = "1.12";
+      if (!fits()) css.lineHeight = "1.02";
     }
 
     function layout() {
@@ -269,6 +273,20 @@
         block.x + block.w <= 1.000001 && block.y + block.h <= 1.000001 && block.ttlMs > 0;
     }
 
+    function arm(box, id, ttl) {
+      clock.clearTimeout(box.timer);
+      box.timer = clock.setTimeout(function () { remove(id); layout(); }, clamp(ttl, 1, 15000));
+    }
+
+    // A heartbeat can extend an existing snapshot, never recreate its DOM.
+    this.renewPhone = function (ttl, count) {
+      var ids = Object.keys(boxes);
+      if (!number(ttl) || ttl <= 0 || !ids.length || ids.length !== count ||
+          !ids.every(function (id) { return !!boxes[id].chat; })) return false;
+      ids.forEach(function (id) { arm(boxes[id], id, ttl); });
+      return true;
+    };
+
     this.update = function (message) {
       if (!Array.isArray(message.blocks) || message.blocks.length > 24 ||
           !number(message.frameWidth) || !number(message.frameHeight) ||
@@ -309,8 +327,7 @@
         box.bounds = block;
         if (changed) needsLayout = true;
         seen[block.id] = true;
-        clock.clearTimeout(box.timer);
-        box.timer = clock.setTimeout(function () { remove(block.id); layout(); }, clamp(block.ttlMs, 1, 15000));
+        arm(box, block.id, block.ttlMs);
       });
       Object.keys(boxes).forEach(function (id) { if (!seen[id]) { remove(id); needsLayout = true; } });
       if (needsLayout) layout();

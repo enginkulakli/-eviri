@@ -99,7 +99,7 @@ test("preserves HDMI behind the web layer and negotiates both refresh and overla
   app.advance(500);
   assert.deepEqual(app.hdmi, [1, "MAIN", "BEHIND", ["0%", "0%", "100%", "100%"]]);
   assert.deepEqual(app.socket.sent, [
-    { type: "hello", subtitleVersion: 2 }, { type: "hello", subtitleVersion: 3 },
+    { type: "hello", subtitleVersion: 2 }, { type: "hello", subtitleVersion: 3 }, { type: "phoneLease" },
   ]);
   app.receive({ text: "Altyazı", ttlMs: 1000 });
   app.advance(600);
@@ -262,4 +262,21 @@ test("a half-open connection with negotiated pong returns to discovery", () => {
   app.advance(16000);
   assert(live.closed);
   assert.deepEqual(app.searches, [false, false]);
+});
+
+test("phone lease preserves nodes, expires without a pong and requests a missing snapshot", () => {
+  const app = setup();
+  app.advance(500);
+  const layer = app.node("textOverlay");
+  app.receive({...message([block("1", .45, .32, 300)]), phone:true});
+  const row = layer.children[0];
+  app.advance(200);
+  app.receive({type:"pong", phoneTtl:500, phoneCount:1});
+  app.advance(300);
+  assert.equal(layer.children[0],row);
+  app.advance(210);
+  assert.equal(layer.children.length,0);
+  app.receive({type:"pong", phoneTtl:500, phoneCount:1});
+  assert.equal(app.socket.sent.at(-1).type,"phoneSync");
+  assert.equal(layer.children.length,0);
 });

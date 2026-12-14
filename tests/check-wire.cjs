@@ -23,4 +23,4 @@ const end = Math.max(...message.blocks.map(b=>b.x+b.w));
 assert.ok(boxes.every(b=>parseFloat(b.style.left) > (1920-1620)/2+1620*end));
 assert.equal(boxes[1].style.backgroundColor,"#0040bb");
 assert.ok(apply(process.argv[3]).every(n=>n.className==="text-box outline"));
-console.log("Kotlin bubble payload accepted by Tizen 3.2.2 and 3.3.1");
+console.log("Kotlin bubble payload accepted by Tizen 3.2.2 and 3.3.2");

@@ -72,7 +72,7 @@ const {execFileSync} = require("node:child_process");
         check(Math.abs(nodes[1].getBoundingClientRect().y-area.y-.33*area.h)<=1,"scroll anchor");
         check(bounds(nodes[1]).right===right,"side column jumped while scrolling");
         const long=layer.lastChild;
-        check(long.textContent.endsWith("…") && long.scrollWidth<=long.clientWidth && long.scrollHeight<=long.clientHeight,"overflow");
+        check(long.textContent==="İ".repeat(650) && long.scrollWidth<=long.clientWidth && long.scrollHeight<=long.clientHeight,"overflow");
         const plain={...sample.blocks[0],text:"Hatırlatıcılar",x:.43,w:.14,y:.22};
         delete plain.bubble;
         overlay.update({...sample,phone:true,blocks:[plain]});
@@ -80,6 +80,24 @@ const {execFileSync} = require("node:child_process");
         const list=Array.from({length:6},(_,i)=>({...plain,id:String(i),x:.42,y:.18+i*.096,w:.17,h:.085,text:"Mesaj "+i}));
         overlay.update({...sample,phone:true,blocks:list});
         check(Array.from(layer.children).every(n=>bounds(n).right<.39*area.w),"list covered phone");
+        const five = list.slice(0,5).map((b,i)=>({...b,y:.21+i*.069,h:.09,
+          text:i===1?"Bu akşam hep birlikte istasyona gideceğiz. Oraya varmadan beni mutlaka ara, seni bekleyeceğim.":"Buluşma yeri "+i}));
+        overlay.update({...sample,phone:true,blocks:five});
+        const stable=Array.from(layer.children);
+        stable.forEach(n=>{
+          const r=bounds(n), b=five.find(b=>b.text===n.textContent);
+          check(b && Math.abs(r.top-area.y-b.y*area.h)<=1 && r.bottom<=area.y+(b.y+.069)*area.h,"downward drift");
+          check(r.left>=0 && r.right<.39*area.w && n.scrollWidth<=n.clientWidth && n.scrollHeight<=n.clientHeight,"long row clipped");
+        });
+        observer.takeRecords();
+        for(let ms=0;ms<60000;ms+=500) {
+          if (ms%5000===0) check(overlay.renewPhone(14000,5),"heartbeat");
+          overlay.update({...sample,phone:true,blocks:five.map(b=>({...b}))});
+        }
+        check(!observer.takeRecords().length,"five stationary messages redrawn");
+        const changed=five.map((b,i)=>i===2?{...b,text:"Yola çıktım."}:b);
+        overlay.update({...sample,phone:true,blocks:changed});
+        check(observer.takeRecords().every(r=>r.target.textContent==="Yola çıktım."),"unchanged sibling redrawn");
         const shifted=list.map(b=>({...b,x:.04}));
         overlay.update({...sample,phone:true,blocks:shifted});
         check(Array.from(layer.children).every(n=>bounds(n).left>.24*area.w && bounds(n).right<=area.w),"no room on left");
@@ -96,7 +114,7 @@ const {execFileSync} = require("node:child_process");
         return layer.children.length;
       },data);
       assert.equal(results,0);
-      console.log(width,height,"chat geometry, contrast, 120 updates without mutation, long text, scroll, legacy passed");
+      console.log(width,height,"chat geometry, contrast, 5 rows, 120 updates without mutation, long text, scroll, legacy passed");
       await page.close();
     }
   } finally {await browser.close();}

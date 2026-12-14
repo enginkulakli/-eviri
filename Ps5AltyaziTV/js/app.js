@@ -163,7 +163,7 @@
   function handleSubtitle(data) {
     if (!data) return;
     if (data.type === "overlay") {
-      if (overlay.update(data)) clearSubtitle();
+      if (overlay.update(data) && byId("subtitle").textContent) clearSubtitle();
       return;
     }
     if (data.type === "refresh") {
@@ -239,6 +239,7 @@
       try {
         current.send('{"type":"hello","subtitleVersion":2}');
         current.send('{"type":"hello","subtitleVersion":3}');
+        current.send('{"type":"phoneLease"}');
       } catch (_) { connectionFailed(current, "Bağlantı kesildi. Yeniden deneniyor…"); return; }
       heartbeatTimer = window.setTimeout(heartbeat, 5000);
     };
@@ -246,7 +247,12 @@
       if (socket !== current || document.hidden) return;
       try {
         var data = JSON.parse(event.data);
-        if (data && data.type === "pong") heartbeatSupported = true;
+        if (data && data.type === "pong") {
+          heartbeatSupported = true;
+          if (data.phoneTtl && !overlay.renewPhone(data.phoneTtl, data.phoneCount)) {
+            current.send('{"type":"phoneSync"}');
+          }
+        }
         lastReply = Date.now();
         handleSubtitle(data);
       } catch (_) {}
