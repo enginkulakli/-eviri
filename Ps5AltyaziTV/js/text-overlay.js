@@ -85,17 +85,90 @@
       return b;
     }
 
-    function paintChat(box, area) {
+    // Estimate the handset from the densest stack of source rows, not a
+    // fixed game coordinate. A stray HUD label must not widen the handset.
+    var handset = null;
+    function sideColumn(rows, area) {
+      var anchor, score = -1;
+      rows.forEach(function (row) {
+        var cx = row.bounds.x + row.bounds.w / 2, weight = 0;
+        rows.forEach(function (other) {
+          var b = other.bounds;
+          if (Math.abs(cx - b.x - b.w / 2) <= .145) weight += other.fallback ? 1 : 2;
+        });
+        if (weight > score) { score = weight; anchor = cx; }
+      });
+      var l = 1, r = 0;
+      rows.forEach(function (row) {
+        var b = row.bounds;
+        if (b.x > anchor + .15 || b.x + b.w < anchor - .15) return;
+        l = Math.min(l, b.x);
+        r = Math.max(r, b.x + b.w);
+      });
+      // Retain the known edges while a conversation scrolls down to a
+      // single short reply. A horizontal move outside the edges reanchors.
+      if (handset && l >= handset.l - .003 && r <= handset.r + .003) {
+        l = handset.l;
+        r = handset.r;
+      } else handset = { l: l, r: r };
+      var span = r - l, margin = .035 + Math.max(0, .20 - span) * .8;
+      var edge = .012, left = l - margin, right = r + margin;
+      var width = clamp(span * 1.12, .20, .32);
+      var useLeft = left - edge >= width * .76 || left >= 1 - right;
+      var room = (useLeft ? left : 1 - right) - edge;
+      // Very wide OCR panels can exhaust both gutters. Never cover the
+      // source row just to fit a caption.
+      if (room < .075) {
+        left = l - .008;
+        right = r + .008;
+        useLeft = left >= 1 - right;
+        room = (useLeft ? left : 1 - right) - edge;
+      }
+      width = Math.min(room, width);
+      return { x: area.x + (useLeft ? left - width : right) * area.w,
+        w: Math.floor(width * area.w) };
+    }
+
+    function placeChat(rows, area) {
+      if (!rows.length) { handset = null; return; }
+      var lane = sideColumn(rows, area), gap = 2;
+      var top = Math.ceil(area.y), bottom = Math.floor(area.y + area.h);
+      rows.sort(function (a, b) { return a.bounds.y - b.bounds.y || a.bounds.x - b.bounds.x; });
+      var total = 0, heights = rows.map(function (row) {
+        var h = Math.max(Math.round(area.h * .034), Math.floor(row.bounds.h * area.h));
+        total += h;
+        return h;
+      });
+      var scale = Math.min(1, (bottom - top - gap * (rows.length - 1)) / total);
+      var cursor = top;
+      var rects = rows.map(function (row, i) {
+        var b = row.bounds, align = row.chat.align;
+        var w = Math.min(lane.w, Math.ceil(Math.max(.055, b.w * 1.10) * area.w));
+        var x = lane.x + (lane.w - w) * (align === "right" ? 1 : align === "left" ? 0 : .5);
+        var h = Math.max(1, Math.floor(heights[i] * scale));
+        var y = Math.max(cursor, Math.round(area.y + b.y * area.h));
+        cursor = y + h + gap;
+        return { x: Math.round(x), y: y, w: w, h: h };
+      });
+      for (var i = rows.length - 1; i >= 0; i--) {
+        var rect = rects[i], row = rows[i];
+        rect.y = Math.min(rect.y, bottom - rect.h);
+        bottom = rect.y - gap;
+        if (rect.w < 12) {
+          row.element.style.visibility = "hidden";
+          row.dirty = true;
+        } else paintChat(row, area, rect);
+      }
+    }
+
+    function paintChat(box, area, rect) {
       var b = box.bounds, meta = box.chat, el = box.element, css = el.style;
-      var x = Math.ceil(area.x + b.x * area.w), y = Math.ceil(area.y + b.y * area.h);
-      var w = Math.max(1, Math.floor(area.x + (b.x + b.w) * area.w) - x);
-      var h = Math.max(1, Math.floor(area.y + (b.y + b.h) * area.h) - y);
-      var rect = { x: x, y: y, w: w, h: h };
+      var x = rect.x, y = rect.y, w = rect.w, h = rect.h;
       if (box.x !== x) css.left = x + "px";
       if (box.y !== y) css.top = y + "px";
       box.x = x;
       box.y = y;
-      if (!box.dirty && box.w === w && box.h === h) return rect;
+      if (!box.dirty && box.w === w && box.h === h) return;
       box.w = w;
       box.h = h;
       box.dirty = false;
@@ -103,7 +176,7 @@
       css.width = w + "px";
       css.height = h + "px";
       css.maxHeight = h + "px";
-      css.textAlign = meta.align;
+      css.textAlign = meta.align === "center" ? "center" : "left";
       var rgb = meta.rgb;
       css.backgroundColor = "#" + ("000000" + rgb.toString(16)).slice(-6);
       css.color = ((rgb >> 16) * 299 + ((rgb >> 8) & 255) * 587 + (rgb & 255) * 114) > 150000 ? "#000" : "#fff";
@@ -133,18 +206,16 @@
         if (best && /[\uD800-\uDBFF]/.test(b.text.charAt(best - 1))) best--;
         el.textContent = b.text.slice(0, best) + "…";
       }
-      return rect;
     }
 
     function layout() {
       var area = videoArea(), placed = [];
       counts = { moved: 0, smaller: 0, grid: false };
       if (!area.w || !area.h) return;
-      var ids = Object.keys(boxes).filter(function (id) {
-        if (!boxes[id].chat) return true;
-        placed.push(paintChat(boxes[id], area));
-        return false;
-      }).sort(function (a, b) {
+      var all = Object.keys(boxes);
+      var rows = all.map(function (id) { return boxes[id]; }).filter(function (box) { return box.chat; });
+      placeChat(rows, area);
+      var ids = all.filter(function (id) { return !boxes[id].chat; }).sort(function (a, b) {
         var first = boxes[a].bounds, second = boxes[b].bounds;
         return Number(second.text.length > 60) - Number(first.text.length > 60) ||
           first.y - second.y || first.x - second.x || (a < b ? -1 : 1);
@@ -205,6 +276,9 @@
       var resized = frameWidth !== message.frameWidth || frameHeight !== message.frameHeight;
       frameWidth = message.frameWidth;
       frameHeight = message.frameHeight;
+      // Android 4.2.1 identifies only detected bubbles. 4.2.2 also
+      // identifies smart phone lists, notifications and plain OCR rows.
+      var phone = message.phone === true || message.blocks.some(chatStyle);
       var seen = Object.create(null), needsLayout = resized;
       message.blocks.forEach(function (block) {
         var box = boxes[block.id];
@@ -216,6 +290,10 @@
           layer.appendChild(box.element);
         }
         var chat = chatStyle(block), old = box.chat;
+        var fallback = phone && !chat;
+        if (fallback) chat = { rgb: 0x28374c, lines: 1, align: "left" };
+        if (box.fallback !== fallback) changed = true;
+        box.fallback = fallback;
         var dirty = !box.bounds || box.bounds.text !== block.text || !!chat !== !!old ||
           (chat && (old.rgb !== chat.rgb || old.lines !== chat.lines || old.align !== chat.align));
         if (old && !chat) {
@@ -245,6 +323,6 @@
       layout();
     };
     this.layout = layout;
-    this.clear = function () { Object.keys(boxes).forEach(remove); counts = { moved: 0, smaller: 0, grid: false }; };
+    this.clear = function () { handset = null; Object.keys(boxes).forEach(remove); counts = { moved: 0, smaller: 0, grid: false }; };
   };
 }(window));
